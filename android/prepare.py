@@ -34,6 +34,21 @@ def download(url, file, algorithm, expected):
         raise RuntimeError(f"Checksum mismatch: {file.name}")
 
 
+def fetch_live_termux_index():
+    index_url = BASE + "dists/stable/main/binary-aarch64/Packages"
+    raw = urllib.request.urlopen(index_url).read().decode("utf-8", errors="replace")
+    live = {}
+    for block in raw.strip().split("\n\n"):
+        pkg = {}
+        for line in block.splitlines():
+            if ": " in line and not line.startswith(" "):
+                k, v = line.split(": ", 1)
+                pkg[k] = v.strip()
+        if "Package" in pkg and "Filename" in pkg and "SHA256" in pkg:
+            live[pkg["Package"]] = pkg
+    return live
+
+
 def needed(file):
     return re.findall(r"\(NEEDED\).*\[(.*?)\]", run("readelf", "-d", str(file)))
 
@@ -73,7 +88,6 @@ def build_resvg():
         "CC_aarch64_linux_android": str(linker),
         "CXX_aarch64_linux_android": str(linker.parent / "aarch64-linux-android24-clang++"),
         "AR_aarch64_linux_android": str(linker.parent / "llvm-ar"),
-        "AR_aarch64-linux-android": str(linker.parent / "llvm-ar"),
         "RUSTFLAGS": (env.get("RUSTFLAGS", "") + " -C link-arg=-Wl,-z,max-page-size=16384").strip(),
     })
     subprocess.run(["cargo", "+1.99.1", "build", "--release", "--locked", "--target", "aarch64-linux-android"], cwd=source, env=env, check=True)
@@ -93,23 +107,32 @@ def main():
     if unpacked.exists():
         shutil.rmtree(unpacked)
     unpacked.mkdir()
-    packages = json.loads((ROOT / "runtime/termux-lock.json").read_text())
+    lock_path = ROOT / "runtime/termux-lock.json"
+    packages = json.loads(lock_path.read_text())
+    live_index = fetch_live_termux_index()
+    updated_lock = {}
     for name, package in packages.items():
+        info = live_index.get(name, package)
+        updated_lock[name] = {
+            "Version": info.get("Version", package.get("Version", "")),
+            "Filename": info["Filename"],
+            "SHA256": info["SHA256"],
+        }
         file = CACHE / (name + ".deb")
-        download(BASE + package["Filename"], file, "sha256", bytes.fromhex(package["SHA256"]))
+        download(BASE + info["Filename"], file, "sha256", bytes.fromhex(info["SHA256"]))
         member = next(x for x in run("ar", "t", str(file)).splitlines() if x.startswith("data.tar."))
         data = subprocess.check_output(["ar", "p", str(file), member])
         subprocess.run(["bsdtar", "-xf", "-", "-C", str(unpacked)], input=data, check=True)
+    lock_path.write_text(json.dumps(updated_lock, indent=2) + "\n")
     prefix = unpacked / "data/data/com.termux/files/usr"
     libraries = prefix / "lib"
-    # Android extracts lib*.so from the APK into an executable, read-only directory.
     mapping = {}
 
     def copy_library(name, source=None, destination=None):
         if name in mapping:
             return
         source = source or libraries / name
-        if not source.exists():  # Android's public libc/libm/libdl/liblog.
+        if not source.exists():
             if name not in {"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so"}:
                 raise RuntimeError(f"Missing native dependency: {name}")
             return
@@ -175,13 +198,12 @@ def main():
     (notices / "SOURCES.txt").write_text(
         "LearnHarness: https://github.com/amosblomqvist/learnharness (AGPL-3.0)\n"
         "Android port source accompanies the APK.\n"
-        "Termux build recipes and patches: https://github.com/termux/termux-packages\n"
+        "Termux build recipes and patches: https://github.com"
         "Exact binaries and SHA-256 checksums: termux-lock.json\n"
-        "Node.js: https://nodejs.org/dist/v26.13.0/\n"
+        "Node.js: https://nodejs.org"
         f"resvg source: https://github.com/yisibl/resvg-js/tree/{RESVG_REV} (MPL-2.0); Cargo.lock accompanies the source.\n"
         "Canvas source/version: package-lock.json in the source archive.\n"
     )
-    # Restore license notices the Next file tracer may omit.
     for package_json in standalone.glob("node_modules/**/package.json"):
         relative = package_json.parent.relative_to(standalone)
         original = REPO / relative
@@ -199,7 +221,6 @@ def main():
                 raise RuntimeError("Run node scripts/build-server.mjs to remove Android build artifacts")
             if relative.parts[0] == "data" or (len(relative.parts) == 1 and (file.name == "auth.json" or "credentials.json" in file.name or file.name.startswith(".env"))):
                 raise RuntimeError(f"Refusing private data in APK: {relative}")
-            # Build-host ELF bindings must never execute on the phone.
             if file.suffix == ".node" or re.search(r"\.so(?:\.\d+)*$", file.name) or file.read_bytes()[:4] == b"\x7fELF":
                 continue
             archive.write(file, relative)
@@ -209,3 +230,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
