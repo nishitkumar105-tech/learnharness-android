@@ -67,11 +67,12 @@ jobs:
           python3 android/verify_apk.py --application-id ai.learnharness.android "$apk"
           python3 -m unittest android.tests.test_verify_apk
       - name: Upload Debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: learnharness-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
-          
+          if-no-files-found: error
+
   standalone:
     name: Standalone (${{ matrix.platform }})
     strategy:
@@ -107,3 +108,4 @@ jobs:
       - run: node scripts/smoke-provider-runtime.mjs
       - run: node scripts/build-server.mjs
       - run: node scripts/smoke-server.mjs --electron
+        
